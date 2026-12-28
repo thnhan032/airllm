@@ -539,6 +539,35 @@ def remove_real_and_linked_file(to_delete):
 
 
 
+def delete_saved_checkpoint_files(checkpoint_path, saving_path, index, saved_keys):
+    """Delete the original files still on disk once every layer has been saved.
+
+    The rolling delete only removes a file when the next one is opened, so the last file read
+    always survives it. A file is removed only if each of its tensors is in ``saved_keys`` and no
+    split layer is a symlink to it.
+    """
+    symlink_targets = {os.path.realpath(p) for p in saving_path.iterdir() if p.is_symlink()}
+    keys_by_file = defaultdict(list)
+    for key, filename in index.items():
+        keys_by_file[filename].append(key)
+
+    for filename, keys in sorted(keys_by_file.items()):
+        to_delete = checkpoint_path / filename
+        if not to_delete.exists() or os.path.realpath(to_delete) in symlink_targets:
+            continue
+        unsaved = [k for k in keys if k not in saved_keys]
+        if unsaved:
+            print(f"keeping original file {to_delete}: {len(unsaved)} tensor(s) in it were not "
+                  f"saved, e.g. {unsaved[0]}")
+            continue
+        print(f"deleting original file: {to_delete}")
+        # Not remove_real_and_linked_file: it fails on regular files (#297).
+        target = os.path.realpath(to_delete) if to_delete.is_symlink() else None
+        to_delete.unlink()
+        if target:
+            os.remove(target)
+
+
 def link_or_copy_file(src, dst):
     """Point dst at src's data without duplicating it, falling back to a real copy.
 
@@ -707,6 +736,7 @@ def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitt
     shard = 0
     n_shards = len(set(index.values()))
     state_dict = {}
+    saved_keys = set()  # tensors that are now in the split output, linked or copied
 
     # Map shard ordinal -> actual checkpoint filename, taken straight from the index. We must NOT
     # reconstruct names like f"model-000{n:02d}-of-000{n_shards:02d}.safetensors": repos differ in
@@ -728,10 +758,12 @@ def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitt
         if marker and marker in layer:
             persist_ngram_mmap(layer, index, checkpoint_path, saving_path,
                                repo_id=repo_id, hf_token=hf_token)
+            saved_keys.update(key for _, key, _ in _ngram_shard_items(layer, index))
             continue
 
         if layer in passthrough:
             src = checkpoint_path / passthrough[layer]
+            saved_keys.update(k for k, v in index.items() if v == passthrough[layer])
             if not os.path.exists(src):
                 assert repo_id is not None
                 huggingface_hub.snapshot_download(repo_id, allow_patterns=os.path.basename(src),
@@ -806,6 +838,7 @@ def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitt
         # decoder layer is not written into that layer's shard (and later streamed onto the GPU).
         layer_state_dict = dict([(k, v) for k, v in state_dict.items()
                                  if layer_owner(k, layers) == layer])
+        saved_keys.update(layer_state_dict)
 
         layer_state_dict = compress_layer_state_dict(layer_state_dict, compression)
 
@@ -822,12 +855,9 @@ def split_and_save_layers(checkpoint_path, layer_shards_saving_path=None, splitt
         del layer_state_dict
         clean_memory()
 
-    # deleting single modelfile if only a single modelfile was existing in hf repo 
-    # and deletion of single modelfile should happen in the end if delete_original=True
-    if delete_original and single_modelfile != None:
-        to_delete = checkpoint_path / single_modelfile
-        print(f"deleting original file: {to_delete}")
-        remove_real_and_linked_file(to_delete)
+    # Single-file checkpoints, and the last file of a sharded one, can only be deleted here.
+    if delete_original:
+        delete_saved_checkpoint_files(checkpoint_path, saving_path, index, saved_keys)
 
     return str(saving_path)
 
